@@ -1,0 +1,143 @@
+{
+    // GitHub Copilot — model and agent configuration
+    "github.copilot.chat.codeGeneration.useInstructionFiles": true,
+    "github.copilot.advanced": {
+        "debug.overrideEngine": "claude-sonnet-4.5"
+    },
+    "chat.useAgentsMdFile": true,
+    "chat.useNestedAgentsMdFiles": true,
+    "chat.experimental.agents.enabled": true,
+    "chat.experimental.agents.directory": ".github/agents",
+    "chat.mcp.autostart": "newAndOutdated",
+    "chat.notifyWindowOnResponseReceived": "windowNotFocused",
+    "task.notifyWindowOnTaskCompletion": 2,
+
+    // MCP server integrations
+    "github.copilot.chat.mcp.servers": {
+        "mcp-atlassian": {
+            "enableAllTools": true,
+            "tools": {
+                "mcp_mcp-atlassian_getAccessibleAtlassianResources": true,
+                "mcp_mcp-atlassian_getJiraIssue": true,
+                "mcp_mcp-atlassian_search": true,
+                "mcp_mcp-atlassian_fetch": true,
+                "mcp_mcp-atlassian_searchJiraIssuesUsingJql": true,
+                "mcp_mcp-atlassian_editJiraIssue": true,
+                "mcp_mcp-atlassian_createJiraIssue": true,
+                "mcp_mcp-atlassian_addCommentToJiraIssue": true,
+                "mcp_mcp-atlassian_getVisibleJiraProjects": true,
+                "mcp_mcp-atlassian_getJiraProjectIssueTypesMetadata": true,
+                "mcp_mcp-atlassian_getTransitionsForJiraIssue": true,
+                "mcp_mcp-atlassian_getJiraIssueRemoteIssueLinks": true,
+                "mcp_mcp-atlassian_transitionJiraIssue": true,
+                "mcp_mcp-atlassian_createConfluencePage": true,
+                "mcp_mcp-atlassian_updateConfluencePage": true,
+                "mcp_mcp-atlassian_getConfluencePage": true
+            }
+        },
+        "playwright": {
+            "enableAllTools": true
+        },
+        "github/github-mcp-server": {
+            "enableAllTools": true
+        },
+        "bitbucket": {
+            "enableAllTools": true
+        },
+        "qTest": {
+            "enableAllTools": true
+        },
+        "rf-result-analyzer": {
+            "enableAllTools": true
+        },
+        "context7": {
+            "enableAllTools": true
+        }
+    },
+
+    // Copilot language enablement
+    "github.copilot.enable": {
+        "*": true,
+        "yaml": true,
+        "plaintext": true,
+        "markdown": true,
+        "python": true,
+        "json": true,
+        "jsonc": true,
+        "xml": true,
+        "html": true,
+        "css": true,
+        "javascript": true,
+        "typescript": true,
+        "bat": true,
+        "powershell": true,
+        "shellscript": true,
+        "dockerfile": true,
+        "properties": true,
+        "ini": true,
+        "toml": true,
+        "log": true
+    },
+
+    // Instruction and agent file locations
+    "chat.instructionsFilesLocations": {
+        ".github/instructions": true
+    },
+    "chat.agentFilesLocations": {
+        ".github/agents": true
+    },
+
+    // File associations for agent and prompt files
+    "files.associations": {
+        "AGENTS.md": "markdown",
+        "*.prompt.md": "markdown"
+    },
+
+    // File exclusions for better performance
+    "files.exclude": {
+        "**/node_modules": true,
+        "**/.env": true,
+        "**/dist": true,
+        "**/coverage": true,
+        "**/ls-academy": true,
+        "**/eval-results": true,
+        "**/__pycache__": true
+    },
+
+    "search.exclude": {
+        "**/node_modules": true,
+        "**/dist": true,
+        "**/.git": true,
+        "**/coverage": true,
+        "**/ls-academy": true,
+        "**/eval-results": true,
+        "**/__pycache__": true,
+        "**/playwright-report": true
+    },
+
+    "files.watcherExclude": {
+        "**/node_modules/**": true,
+        "**/.git/objects/**": true,
+        "**/ls-academy/**": true,
+        "**/eval-results/**": true,
+        "**/__pycache__/**": true,
+        "**/playwright-report/**": true,
+        "**/test-results/**": true
+    },
+
+    // Quick access to Copilot
+    "workbench.commandPalette.experimental.askChatLocation": "quickChat",
+
+    // Memory / performance improvements
+    "workbench.editor.limit.enabled": true,
+    "workbench.editor.limit.value": 10,
+    "workbench.editor.limit.perEditorGroup": true,
+    "workbench.editor.closeEmptyGroups": true,
+    "files.autoSave": "afterDelay",
+
+    // Python environment
+    "python-envs.defaultEnvManager": "ms-python.python:system",
+
+    // NOTE: MCP servers are now configured in mcp.json (user-level config)
+    // The workspace settings.json should NOT have mcp.servers to avoid conflicts
+}

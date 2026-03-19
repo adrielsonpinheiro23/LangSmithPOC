@@ -1,0 +1,14 @@
+{
+  "name": "ai-qa-playwright",
+  "version": "1.0.0",
+  "description": "Playwright API tests for AI Chat Agent QA POC",
+  "scripts": {
+    "test": "npx playwright test",
+    "test:api": "npx playwright test chat-api",
+    "test:consistency": "npx playwright test consistency",
+    "report": "npx playwright show-report"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.49.0"
+  }
+}

@@ -1,0 +1,91 @@
+{
+	"servers": {
+		"rf-result-analyzer": {
+			"type": "stdio",
+			"command": "py",
+			"args": [
+				"-3",
+				"c:\\Users\\Antonio Ad.Pinheiro\\.vscode-insiders\\extensions\\masq.masq-copilot-extension-2.0.0\\resources\\mcp\\rf-result-analyzer\\launch-rf-analyzer.py"
+			]
+		},
+		"qTest": {
+			"command": "npx",
+			"args": [
+				"-y",
+				"mcp-remote",
+				"https://accruent.qtestnet.com/mcp",
+				"--header",
+				"Authorization:Bearer 01c64063-22cd-40eb-9088-f45cf90c57a8"
+			],
+			"env": {},
+			"type": "stdio"
+		},
+		"github/github-mcp-server": {
+			"type": "http",
+			"url": "https://api.githubcopilot.com/mcp/",
+			"gallery": "https://api.mcp.github.com/2025-09-15/v0/servers/ab12cd34-5678-90ef-1234-567890abcdef",
+			"version": "0.13.0"
+		},
+		"playwright": {
+			"command": "npx",
+			"args": [
+				"@playwright/mcp@latest",
+				"--extension"
+			],
+			"type": "stdio"
+		},
+		"playwright-extension": {
+			"command": "npx",
+			"args": [
+				"@playwright/mcp@latest",
+				"--extension"
+			],
+			"type": "stdio"
+		},
+		"mcp-atlassian": {
+			"command": "npx",
+			"args": [
+				"-y",
+				"mcp-remote",
+				"https://mcp.atlassian.com/v1/sse"
+			],
+			"env": {},
+			"type": "stdio"
+		},
+		"atlassian/atlassian-mcp-server": {
+			"url": "https://mcp.atlassian.com/v1/sse",
+			"type": "http"
+		},
+		"bitbucket": {
+			"command": "npx",
+			"args": [
+				"-y",
+				"@aashari/mcp-server-atlassian-bitbucket"
+			],
+			"env": {
+				"ATLASSIAN_USER_EMAIL": "antonioadrielson.pinheiro@accruent.com",
+				"ATLASSIAN_API_TOKEN": "ATATT3xFfGF0a7XgR73dJCTjmh_OrGkeShE8plxVPI527nbId7ZJah2OCQPbIKyULFsNK3B5KS6Y33vKr5jlwWa7nmc7NvE8gLsUR6IuoloevPS9XPuqVqeX8apILPSXKvYfYVqlz88KacOwYMt66C5kZ5tnA3ahBPCV4JQb_5mLCM6fFHa8qSA=0556664E",
+				"BITBUCKET_DEFAULT_WORKSPACE": "accruent-hub"
+			},
+			"type": "stdio"
+		},
+		"context7": {
+			"command": "npx",
+			"args": [
+				"-y",
+				"@upstash/context7-mcp",
+				"--api-key",
+				"ctx7sk-63b9d727-6eb9-4b31-819b-d1495adc86ee"
+			],
+			"type": "stdio"
+		}
+	},
+	"inputs": [
+		{
+			"id": "token",
+			"type": "promptString",
+			"description": "",
+			"password": true
+		}
+	]
+}
