@@ -20,11 +20,27 @@ This skill covers the Playwright TypeScript evaluation pipeline:
 
 | File | Purpose | Key Exports |
 |------|---------|-------------|
-| `types.ts` | Interfaces | TestCase, EvalResult, FailureType, RunMetadata |
-| `evaluators.ts` | Scoring engine | evaluateResponse, llmJudge, PASS_THRESHOLD |
-| `helpers.ts` | Infrastructure | sendChatRequest, loadDataset, TestSummary |
-| `chat-api.spec.ts` | Main tests | 4 suites (validation, category, HTTP, judge) |
+| `types.ts` | Interfaces | TestCase, EvalResult, FailureType (16 types), NliResult, RunMetadata |
+| `evaluators.ts` | Scoring engine | evaluateResponse, nliEvaluate, llmJudge, extractFinalAnswer, hasHedging, isStrongContradiction, containsDirectAnswer, PASS_THRESHOLD |
+| `helpers.ts` | Infrastructure | sendChatRequest, loadDataset, TestSummary (with NLI audit + judge impact tracking) |
+| `chat-api.spec.ts` | Main tests | 4 suites + Risk-Gated Dual Signal (weighted risk scoring, conditional judge) |
 | `consistency.spec.ts` | Stability | Repeated prompt comparison |
+
+### Evaluation Pipeline (when NLI enabled)
+
+```
+Input → Chat API → Response
+  → evaluateResponse() [rule-based + NLI scoring]
+    → extractFinalAnswer() strips contrast markers for NLI
+    → hasHedging() reduces entailment confidence if hedged
+    → isStrongContradiction() soft margin (hard fail at threshold+0.10, buffer zone below)
+    → containsDirectAnswer() catches semantic illusions
+  → Risk-Gated Dual Signal [in chat-api.spec.ts]
+    → Weighted risk score (borderline=+2, midContradiction=+2, lowEntailment=+1, signalConflict=+3, lacksAnswer=+2)
+    → Judge called when riskScore >= 3 OR high-confidence contradiction
+    → Deterministic downgrade (cap at PASS_THRESHOLD - 0.05, never score * 0.5)
+  → TestSummary records NLI audit + judge impact
+```
 
 ### Execution Commands
 
@@ -63,12 +79,21 @@ npm run report
 |----------|---------|---------|
 | `GITHUB_TOKEN` | — | Bearer token for LLM API |
 | `CHAT_API_BASE_URL` | `https://models.inference.ai.azure.com` | API endpoint |
-| `ENABLE_LLM_JUDGE` | `false` | Opt-in LLM-as-judge |
+| `ENABLE_LLM_JUDGE` | `false` | Opt-in LLM-as-judge (risk-gated when NLI active) |
 | `ENABLE_RETRY` | `false` | Retry on 429/5xx |
+| `ENABLE_EMBEDDINGS` | `false` | Opt-in embedding similarity boost |
+| `ENABLE_NLI` | `false` | Opt-in NLI evaluation (primary semantic signal) |
+| `NLI_CONTRADICTION_THRESHOLD` | `0.70` | NLI contradiction confidence threshold |
 
-## Test Result Interpretation
+### TypeScript Compilation
 
-### Summary Output Structure
+```bash
+# Verify all files compile cleanly after edits
+cd playwright
+npx tsc --noEmit --target es2020 --moduleResolution node --esModuleInterop \
+  playwright.config.ts tests/chat-api.spec.ts tests/consistency.spec.ts \
+  tests/evaluators.ts tests/helpers.ts tests/types.ts
+```
 
 ```
 ======================================================================
@@ -107,6 +132,42 @@ npm run report
 - **PASS**: Pass rate ≥ 85% (QUALITY_THRESHOLD)
 - **WARNING**: Pass rate < 85% — action required
 - Configured in `helpers.ts` as `QUALITY_THRESHOLD = 0.85`
+- PASS_THRESHOLD = 0.70 (per-test score threshold)
+
+### NLI Audit Output (when ENABLE_NLI=true)
+
+```
+  NLI calibration (19 evaluations):
+    Verdicts: entailment=14 contradiction=3 neutral=2
+    Avg confidence: entail=87% contra=78% neutral=45%
+
+  NLI risk-gated audit (19 tests):
+    Judge triggered: 4/19 (21% — target ~20%)
+    Judge disagreements: 1 (25% of judge calls)
+    >>> WARNING: disagreement rate exceeds 15% — review calibration <<<
+    Judge changed outcome: 1 (25% of judge calls)
+```
+
+### Failure Types (16 total)
+
+| Failure Type | Severity | Trigger |
+|-------------|----------|--------|
+| `incorrect_fact` | Critical | Hallucination or exact match miss |
+| `nli_contradiction` | Critical | NLI contradiction above threshold |
+| `contested` | High | Hard-fail degraded by judge arbitration |
+| `judge_disagreement` | Medium | Judge disagrees on borderline pass |
+| `missing_answer` | Medium | Expected answer text absent from response (semantic illusion) |
+| `judge_failed` | Medium | Judge veto on borderline pass (heuristic mode) |
+| `unexpected_refusal` | High | Model refused a valid question |
+| `format_failure` | High | Response doesn't match expected format |
+| `contradiction_detected` | Medium | Response contains both correct/incorrect |
+| `low_semantic_score` | Medium | Semantic similarity too low |
+| `missing_keyword` | Medium | No expected keywords found |
+| `low_keyword_coverage` | Low | Partial keyword coverage |
+| `too_short` | Low | Below min_length |
+| `low_score` | Low | General score miss |
+| `model_variance` | Info | Retry would have passed |
+| `hallucination` | Critical | Negative keyword detected |
 
 ### Snapshot Files
 
@@ -159,3 +220,8 @@ npx playwright show-report
 - **Don't** set `retries > 0` in config — use `ENABLE_RETRY` env flag instead (retry at API level, not test level)
 - **Don't** add `test.setTimeout()` per test — use global `timeout` in config
 - **Don't** hardcode tokens in test files — always use env vars
+- **Don't** use `score * 0.5` for arbitration — use deterministic downgrade (`Math.min(score, PASS_THRESHOLD - 0.05)`)
+- **Don't** use boolean OR for risk flags — use weighted risk scoring (`riskScore += weight`)
+- **Don't** pass full response to NLI — use `extractFinalAnswer()` to focus on the conclusion
+- **Don't** trust NLI entailment blindly — check `containsDirectAnswer()` for semantic illusions
+- **Don't** treat all contradictions equally — use `isStrongContradiction()` soft margin (buffer zone at threshold to threshold+0.10)

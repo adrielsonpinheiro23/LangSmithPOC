@@ -107,6 +107,36 @@ export function isRetryEnabled(): boolean {
   return process.env.ENABLE_RETRY === "true" || process.env.ENABLE_RETRY === "1";
 }
 
+/** Check if embedding-based semantic scoring is enabled (opt-in via env flag). */
+export function isEmbeddingsEnabled(): boolean {
+  return process.env.ENABLE_EMBEDDINGS === "true" || process.env.ENABLE_EMBEDDINGS === "1";
+}
+
+/**
+ * Check if NLI-style model-based evaluation is enabled (opt-in via env flag).
+ * When enabled, NLI is the primary semantic signal (replaces Jaccard).
+ * Embedding becomes redundant (NLI subsumes it).
+ * Judge is called selectively via risk-gating (~20% of tests).
+ * Cost: 1 API call per test (NLI) + ~0.2 extra (risk-gated judge).
+ */
+export function isNliEnabled(): boolean {
+  return process.env.ENABLE_NLI === "true" || process.env.ENABLE_NLI === "1";
+}
+
+/**
+ * Configurable NLI contradiction threshold.
+ * NLI contradiction with confidence >= this value → hard fail.
+ * Below this → NLI feeds into weighted score as effectiveSemantic = 0.
+ *
+ * Default: 0.70. Tune via calibration data:
+ *   - If you see false-positive contradictions, raise it.
+ *   - If real contradictions slip through, lower it.
+ */
+export function getNliContradictionThreshold(): number {
+  const val = parseFloat(process.env.NLI_CONTRADICTION_THRESHOLD ?? "");
+  return isFinite(val) && val >= 0 && val <= 1 ? val : 0.70;
+}
+
 /** Compute SHA-256 hash of the dataset file for reproducibility tracking. */
 export function getDatasetVersion(): string {
   const datasetPath = path.resolve(__dirname, "../../datasets/test_cases.json");
@@ -149,6 +179,17 @@ class TestSummary {
   private metadata: RunMetadata | null = null;
   private latencies: number[] = [];
   private totalTokens = 0;
+  private _totalRetries = 0;
+  private _recoveredByRetry = 0;
+  private _judgeUpgrades = 0;
+  private _judgeVetos = 0;
+  // NLI calibration data — tracks verdict distribution, confidence bands,
+  // and judge agreement to enable threshold tuning over time.
+  private _nliVerdicts: Array<{ verdict: string; confidence: number; judgeAgrees?: boolean; finalPassed: boolean }> = [];
+  // NLI audit trail — per-test decision record for risk-gated dual signal observability.
+  private _nliAudit: Array<{ verdict: string; confidence: number; judgeUsed: boolean; judgeAgreed?: boolean; finalPassed: boolean }> = [];
+  // Judge impact — how often the judge actually changed the final outcome
+  private _judgeImpactCount = 0;
 
   setMetadata(meta: RunMetadata): void {
     this.metadata = meta;
@@ -175,6 +216,45 @@ class TestSummary {
   /** Accumulate token usage for cost estimation. */
   logTokens(total: number): void {
     this.totalTokens += total;
+  }
+
+  /** Record that a test-level retry was attempted. */
+  logRetry(): void {
+    this._totalRetries++;
+  }
+
+  /** Record that a retry recovered a failing test. */
+  logRetryRecovery(): void {
+    this._recoveredByRetry++;
+  }
+
+  /** Track when judge upgrades a borderline failure. */
+  logJudgeUpgrade(): void {
+    this._judgeUpgrades++;
+  }
+
+  /** Track when judge vetos a borderline pass. */
+  logJudgeVeto(): void {
+    this._judgeVetos++;
+  }
+
+  /** Log an NLI evaluation result for calibration tracking. */
+  logNliResult(verdict: string, confidence: number, judgeAgrees?: boolean, finalPassed?: boolean): void {
+    this._nliVerdicts.push({ verdict, confidence, judgeAgrees, finalPassed: finalPassed ?? false });
+  }
+
+  /**
+   * Log an NLI audit record — one per test where NLI was active.
+   * Captures the full decision path: NLI verdict, whether judge was
+   * invoked (risk-gated), whether they agreed, and the final outcome.
+   */
+  logNliAudit(verdict: string, confidence: number, judgeUsed: boolean, judgeAgreed: boolean | undefined, finalPassed: boolean): void {
+    this._nliAudit.push({ verdict, confidence, judgeUsed, judgeAgreed, finalPassed });
+  }
+
+  /** Track when the judge actually changed the pass/fail outcome. */
+  logJudgeImpact(): void {
+    this._judgeImpactCount++;
   }
 
   /**
@@ -207,6 +287,14 @@ class TestSummary {
       p75: percentile(this.similarityLog, 75),
     } : null;
 
+    const scores = this.results.map(r => r.score);
+    const scoreStats = scores.length > 0 ? {
+      p25: percentile(scores, 25),
+      median: percentile(scores, 50),
+      p75: percentile(scores, 75),
+      buckets: scoreBuckets(scores),
+    } : null;
+
     const latencyStats = this.latencies.length > 0 ? {
       count: this.latencies.length,
       avgMs: Math.round(this.latencies.reduce((a, b) => a + b, 0) / this.latencies.length),
@@ -223,6 +311,48 @@ class TestSummary {
       avgScore,
       meetsQualityThreshold: passRate >= QUALITY_THRESHOLD,
       failureCounts,
+      retryStats: {
+        totalRetries: this._totalRetries,
+        recoveredByRetry: this._recoveredByRetry,
+      },
+      judgeStats: {
+        upgrades: this._judgeUpgrades,
+        vetos: this._judgeVetos,
+      },
+      nliCalibration: this._nliVerdicts.length > 0 ? (() => {
+        const entails = this._nliVerdicts.filter(v => v.verdict === "entailment");
+        const contras = this._nliVerdicts.filter(v => v.verdict === "contradiction");
+        const neutrals = this._nliVerdicts.filter(v => v.verdict === "neutral");
+        return {
+          total: this._nliVerdicts.length,
+          verdicts: { entailment: entails.length, contradiction: contras.length, neutral: neutrals.length },
+          avgConfidence: {
+            entailment: entails.length > 0 ? entails.reduce((s, v) => s + v.confidence, 0) / entails.length : 0,
+            contradiction: contras.length > 0 ? contras.reduce((s, v) => s + v.confidence, 0) / contras.length : 0,
+            neutral: neutrals.length > 0 ? neutrals.reduce((s, v) => s + v.confidence, 0) / neutrals.length : 0,
+          },
+          // Track how often NLI contradictions end up passing (threshold too high?)
+          contradictionsThatPassed: contras.filter(v => v.finalPassed).length,
+          // Track how often NLI entailments end up failing (other signals overriding?)
+          entailmentsThatFailed: entails.filter(v => !v.finalPassed).length,
+        };
+      })() : null,
+      nliAudit: this._nliAudit.length > 0 ? (() => {
+        const total = this._nliAudit.length;
+        const judgeUsedCount = this._nliAudit.filter(a => a.judgeUsed).length;
+        const judgeRecords = this._nliAudit.filter(a => a.judgeUsed && a.judgeAgreed !== undefined);
+        const judgeDisagreed = judgeRecords.filter(a => !a.judgeAgreed).length;
+        return {
+          total,
+          judgeTriggered: judgeUsedCount,
+          judgeRate: judgeUsedCount / total,
+          disagreements: judgeDisagreed,
+          disagreementRate: judgeRecords.length > 0 ? judgeDisagreed / judgeRecords.length : 0,
+          judgeImpactCount: this._judgeImpactCount,
+          judgeImpactRate: judgeUsedCount > 0 ? this._judgeImpactCount / judgeUsedCount : 0,
+        };
+      })() : null,
+      scoreDistribution: scoreStats,
       similarityDistribution: simStats,
       latencyStats,
       totalTokens: this.totalTokens,
@@ -260,6 +390,14 @@ class TestSummary {
         console.log(`  >>> BELOW QUALITY THRESHOLD — action required <<<`);
       }
 
+      // Score distribution — is the scoring system stable?
+      if (snap.scoreDistribution) {
+        const sd = snap.scoreDistribution;
+        console.log(`\n  Score distribution: p25=${sd.p25.toFixed(2)} median=${sd.median.toFixed(2)} p75=${sd.p75.toFixed(2)}`);
+        const bk = Object.entries(sd.buckets).map(([k, v]) => `${k}:${v}`).join("  ");
+        console.log(`    Buckets: ${bk}`);
+      }
+
       // Per-category breakdown
       const categories = [...new Set(this.results.map((r) => r.category))];
       console.log("");
@@ -267,10 +405,12 @@ class TestSummary {
       for (const cat of categories) {
         const catResults = this.results.filter((r) => r.category === cat);
         const catPassed = catResults.filter((r) => r.passed).length;
-        const catAvgScore = catResults.reduce((s, r) => s + r.score, 0) / catResults.length;
+        const catScores = catResults.map((r) => r.score);
+        const catAvgScore = catScores.reduce((s, v) => s + v, 0) / catScores.length;
+        const catMedian = percentile(catScores, 50);
         const status = catPassed === catResults.length ? "PASS" : "FAIL";
         console.log(
-          `  [${status}] ${cat}: ${catPassed}/${catResults.length} (avg score: ${catAvgScore.toFixed(2)})`
+          `  [${status}] ${cat}: ${catPassed}/${catResults.length} (avg: ${catAvgScore.toFixed(2)}, median: ${catMedian.toFixed(2)})`
         );
       }
 
@@ -293,6 +433,64 @@ class TestSummary {
           if (f.judgeVerdict) {
             console.log(`      Judge: ${f.judgeVerdict}`);
           }
+        }
+      }
+
+      // Retry stats — visibility into flakiness
+      if (this._totalRetries > 0) {
+        const retryRate = snap.total > 0 ? this._totalRetries / snap.total : 0;
+        console.log(`\n  Retries: ${this._totalRetries} attempted, ${this._recoveredByRetry} recovered (${pct(retryRate)} retry rate)`);
+        if (retryRate > 0.2) {
+          console.log(`  >>> HIGH RETRY RATE (${pct(retryRate)}) — investigate systemic flakiness <<<`);
+        }
+      }
+
+      // Judge override visibility + drift control
+      if (this._judgeUpgrades > 0 || this._judgeVetos > 0) {
+        const totalOverrides = this._judgeUpgrades + this._judgeVetos;
+        const overrideRate = snap.total > 0 ? totalOverrides / snap.total : 0;
+        console.log(`\n  Judge overrides: ${this._judgeUpgrades} upgrades, ${this._judgeVetos} vetos (${pct(overrideRate)} of tests)`);
+        if (overrideRate > 0.2) {
+          console.log(`  >>> JUDGE DRIFT WARNING: overrides exceed 20% — evaluator and judge are diverging <<<`);
+          console.log(`  >>> Action: review judge-overruled cases, recalibrate weights or threshold <<<`);
+        }
+        if (this._judgeUpgrades > 0 && snap.total > 0 && this._judgeUpgrades / snap.total > 0.15) {
+          console.log(`  >>> JUDGE LENIENCY: ${this._judgeUpgrades} upgrades (${pct(this._judgeUpgrades / snap.total)}) — rule-based eval may be too strict <<<`);
+        }
+      }
+
+      // NLI calibration data — enables threshold tuning
+      if (snap.nliCalibration) {
+        const nc = snap.nliCalibration;
+        console.log(`\n  NLI calibration (${nc.total} evaluations):`);
+        console.log(`    Verdicts: entailment=${nc.verdicts.entailment} contradiction=${nc.verdicts.contradiction} neutral=${nc.verdicts.neutral}`);
+        console.log(`    Avg confidence: entail=${(nc.avgConfidence.entailment * 100).toFixed(0)}% contra=${(nc.avgConfidence.contradiction * 100).toFixed(0)}% neutral=${(nc.avgConfidence.neutral * 100).toFixed(0)}%`);
+        if (nc.contradictionsThatPassed > 0) {
+          console.log(`    !! ${nc.contradictionsThatPassed} contradiction(s) ended up passing — consider lowering NLI_CONTRADICTION_THRESHOLD`);
+        }
+        if (nc.entailmentsThatFailed > 0) {
+          console.log(`    !! ${nc.entailmentsThatFailed} entailment(s) ended up failing — other rule-based signals may be too strict`);
+        }
+      }
+
+      // NLI audit — risk-gated dual signal observability
+      if (snap.nliAudit) {
+        const na = snap.nliAudit;
+        console.log(`\n  NLI risk-gated audit (${na.total} tests):`);
+        console.log(`    Judge triggered: ${na.judgeTriggered}/${na.total} (${(na.judgeRate * 100).toFixed(0)}% — target ~20%)`);
+        if (na.disagreements > 0) {
+          console.log(`    Judge disagreements: ${na.disagreements} (${(na.disagreementRate * 100).toFixed(0)}% of judge calls)`);
+          if (na.disagreementRate > 0.25) {
+            console.log(`    >>> SERIOUS: disagreement rate exceeds 25% — NLI and judge are fundamentally misaligned <<<`);
+          } else if (na.disagreementRate > 0.15) {
+            console.log(`    >>> WARNING: disagreement rate exceeds 15% — review calibration <<<`);
+          }
+        }
+        if (na.judgeImpactCount > 0) {
+          console.log(`    Judge changed outcome: ${na.judgeImpactCount} (${(na.judgeImpactRate * 100).toFixed(0)}% of judge calls)`);
+        }
+        if (na.judgeRate > 0.4) {
+          console.log(`    >>> HIGH JUDGE TRIGGER RATE — risk flags may be too sensitive, review thresholds <<<`);
         }
       }
     }
@@ -373,6 +571,21 @@ function percentile(values: number[], p: number): number {
     return sorted[lower] + frac * (sorted[lower + 1] - sorted[lower]);
   }
   return sorted[lower];
+}
+
+/** Bucket scores into ranges for distribution analysis. */
+function scoreBuckets(scores: number[]): Record<string, number> {
+  const buckets: Record<string, number> = {
+    "0.0-0.3": 0, "0.3-0.5": 0, "0.5-0.7": 0, "0.7-0.85": 0, "0.85-1.0": 0,
+  };
+  for (const s of scores) {
+    if (s < 0.3) buckets["0.0-0.3"]++;
+    else if (s < 0.5) buckets["0.3-0.5"]++;
+    else if (s < 0.7) buckets["0.5-0.7"]++;
+    else if (s < 0.85) buckets["0.7-0.85"]++;
+    else buckets["0.85-1.0"]++;
+  }
+  return buckets;
 }
 
 /** Singleton summary instance — import and use across all spec files. */

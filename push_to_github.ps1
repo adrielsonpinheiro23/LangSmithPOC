@@ -2,7 +2,7 @@
 # This bypasses credential manager issues entirely
 
 param(
-    [string]$Token = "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",
+    [string]$Token = $env:GITHUB_TOKEN,
     [string]$Owner = "adrielsonpinheiro23",
     [string]$Repo = "LangSmithPOC",
     [string]$Branch = "main",

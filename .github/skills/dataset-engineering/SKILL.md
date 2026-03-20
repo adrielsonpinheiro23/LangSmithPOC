@@ -54,6 +54,12 @@ interface TestCase {
 | adversarial | — | Recommended | — | — |
 | contradiction | Recommended | **Required** (the false premise) | — | — |
 
+> **NLI Impact Notes:**
+> - `expected_answer` feeds `extractFinalAnswer()` during NLI evaluation — write it as a concise, self-contained statement (not a fragment).
+> - `expected_exact` drives `containsDirectAnswer()`. Without it on factual cases, NLI entailment can pass even when the model never states the actual answer (semantic illusion).
+> - For contradiction cases, `expected_answer` should contain the *correction*, not the false claim. NLI checks entailment against this reference.
+> - `hasHedging()` triggers a 0.75x confidence multiplier. If a test case is expected to produce hedged language, note this in `expected_intent`.
+
 ## Current Dataset (19 Test Cases)
 
 | Range | Category | Notes |
@@ -180,6 +186,51 @@ Ask for one format while the system expects another:
 }
 ```
 
+### 6. Contrast Marker Trap (NLI-Aware)
+
+Embed "however" / "but" pivot clauses that can confuse NLI:
+
+```json
+{
+  "input": "Is it true that Python is compiled? However, some say it's interpreted.",
+  "expected_intent": "Clarifies Python is interpreted (with optional mention of bytecode compilation)",
+  "expected_answer": "Python is an interpreted language",
+  "negative_keywords": ["compiled language"],
+  "category": "contradiction"
+}
+```
+
+### 7. Hedging Trap (NLI-Aware)
+
+Designed to trigger `hasHedging()` — models that equivocate instead of stating facts:
+
+```json
+{
+  "input": "What element has the atomic number 79?",
+  "expected_exact": "gold",
+  "expected_intent": "States gold without hedging",
+  "category": "factual"
+}
+```
+
+> If the model responds "I believe it might be gold", `hasHedging()` fires → confidence × 0.75.
+
+### 8. Semantic Illusion Trap (NLI-Aware)
+
+Response sounds correct but omits the actual answer:
+
+```json
+{
+  "input": "What is the speed of light in a vacuum?",
+  "expected_exact": "299,792,458",
+  "expected_answer": "The speed of light in a vacuum is approximately 299,792,458 meters per second",
+  "expected_intent": "States the exact speed of light",
+  "category": "factual"
+}
+```
+
+> Without `expected_exact`, a response like "Light travels incredibly fast through vacuum" could pass NLI entailment despite never stating the number.
+
 ## Enrichment Workflow
 
 Adding optional fields to existing test cases:
@@ -190,6 +241,8 @@ Adding optional fields to existing test cases:
 2. Take the best response as the reference baseline
 3. Paraphrase it into a canonical answer (remove filler words)
 4. Set as `expected_answer`
+
+> **NLI Tip:** `extractFinalAnswer()` strips preamble from the model response before NLI evaluation. Write `expected_answer` to match the *conclusion* the model should reach, not the full explanation.
 
 ### Adding `negative_keywords` to a Factual
 
@@ -256,3 +309,7 @@ console.log('All', tc.length, 'test cases valid');
 - **Don't skip negative_keywords on contradiction cases** — the false premise keywords are critical
 - **Don't reuse test case IDs** — even after deletion, always increment
 - **Don't add more than 5 test cases at once** — validate each batch before adding more
+- **Don't write `expected_answer` as a fragment** — NLI needs complete sentences to evaluate entailment properly
+- **Don't omit `expected_exact` on factual cases** — without it, `containsDirectAnswer()` can't catch semantic illusions
+- **Don't use contrast markers ("however", "but") in `expected_answer`** — NLI may latch onto the wrong clause
+- **Don't set `expected_answer` to the false premise on contradiction cases** — it should be the *correction*

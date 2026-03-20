@@ -127,7 +127,13 @@ def keyword_evaluator(run, example):
     return EvaluationResult(key="keyword_coverage", score=found)
 
 def semantic_evaluator(run, example):
-    """Mirrors Playwright's semanticScore evaluator (Jaccard)."""
+    """Simplified mirror of Playwright's semantic scoring.
+    
+    NOTE: Playwright now uses LLM-based NLI (entailment/contradiction/neutral)
+    as its primary semantic signal via evaluateNLI() + extractFinalAnswer().
+    This Jaccard-based version is a lightweight approximation for LangSmith.
+    For full NLI parity, use an LLM evaluator in LangSmith instead.
+    """
     output = run.outputs.get("output", "")
     reference = example.outputs.get("expected_answer", "")
     
@@ -170,6 +176,8 @@ results_b = evaluate(chat_agent_v2, data="ai-eval-suite", experiment_prefix="v2"
 ### Posting Playwright Results to LangSmith
 
 Bridge pattern — take `eval-results/*.json` snapshots and post as feedback:
+
+> **Note:** Playwright snapshots now include `nliAudit` data (agreement rate, judge impact rate, contested count). Include this in feedback metadata for LangSmith dashboard correlation.
 
 ```python
 import json
@@ -221,3 +229,4 @@ def evaluate_response(prompt: str, response: str) -> dict:
 - **Experiment naming**: Use prefixes like `v1-baseline`, `v2-new-weights`
 - **Don't duplicate evaluators** — keep Playwright as source of truth, mirror in Python
 - **Use feedback API** to close the loop between Playwright runs and LangSmith
+- **NLI divergence** — Playwright uses LLM-based NLI (gpt-4o-mini); LangSmith Python evaluators use Jaccard approximation. For production parity, implement an NLI evaluator in Python using the same entailment prompt from `evaluators.ts`

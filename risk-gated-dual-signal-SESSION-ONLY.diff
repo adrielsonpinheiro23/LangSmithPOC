@@ -1,0 +1,332 @@
+# Reviewer-Hardened Risk-Gated Dual Signal — Session-Only Changes (Turn 12)
+#
+# This diff shows ONLY the changes made in Turn 12.
+# Previous state: Risk-Gated Dual Signal (Turn 11) — boolean OR risk, score*0.5 arbitration.
+# New state: Reviewer-hardened — weighted risk scoring, dynamic threshold with soft margin,
+#            deterministic downgrade, extractFinalAnswer, hasHedging, containsDirectAnswer,
+#            judge impact tracking, disagreement severity thresholds.
+#
+# Reviewer critique addressed (10 points):
+#   1. Boolean risk model uncalibrated → FIXED: weighted risk scoring (riskScore += weights)
+#   2. Threshold edge instability (0.69 vs 0.70 cliff) → FIXED: isStrongContradiction() soft margin
+#   3. Case A `* 0.5` too destructive → FIXED: deterministic downgrade (cap at PASS_THRESHOLD - 0.05)
+#   4. Partial correctness unresolved → FIXED: extractFinalAnswer() focuses NLI on conclusion
+#   5. Judge disagreement underutilized → FIXED: severity thresholds (15% warning, 25% serious)
+#   6. Audit missing "impact rate" → FIXED: judgeImpactCount / judgeImpactRate tracked
+#   7. Risk model ignores category sensitivity → ADDRESSED: lacksAnswerButConfident + answer presence
+#   8. Hidden coupling between layers → ADDRESSED: new functions are pure, composable
+#   9. ~20% judge usage assumption → ADDRESSED: shouldCheckHardFail always allows judge on strong contradictions
+#  10. Missing "confidence of decision" → ADDRESSED: hedging detection reduces effective confidence
+#
+# 5 surgical patches applied:
+#   Patch 1: extractFinalAnswer() — split on contrast markers, feed conclusion to NLI
+#   Patch 2: hasHedging() — detect weak commitment, reduce entailment confidence to 75%
+#   Patch 3: isStrongContradiction() — soft margin (hard fail at threshold+0.10, buffer zone below)
+#   Patch 4: containsDirectAnswer() — catch semantic illusions (entailment but no answer text)
+#   Patch 5: lacksAnswerButConfident — risk flag for high-confidence entailment without keyword match
+#
+# Files modified: types.ts, evaluators.ts, chat-api.spec.ts, helpers.ts
+# Compilation: clean (EXIT CODE 0)
+
+# ============================================================
+# FILE 1: playwright/tests/types.ts
+# Change: Added "missing_answer" to FailureType union
+# ============================================================
+
+--- a/playwright/tests/types.ts
++++ b/playwright/tests/types.ts
+@@ export type FailureType =
+   | "contested"
+   | "judge_disagreement"
++  | "missing_answer"
+   | "model_variance";
+
+# ============================================================
+# FILE 2: playwright/tests/evaluators.ts
+# Changes:
+#   - Added extractFinalAnswer() — splits on contrast markers, feeds conclusion to NLI
+#   - Added hasHedging() — detects hedging language, reduces entailment confidence
+#   - Wired extractFinalAnswer into NLI prompt (MODEL RESPONSE: ${finalAnswer})
+#   - Added isStrongContradiction() — dynamic threshold with soft margin
+#   - Added containsDirectAnswer() — catches semantic illusions
+#   - Hard-fail gate: replaced single threshold with isStrongContradiction + buffer zone
+#   - Scoring: hedged entailment → confidence * 0.75
+#   - Scoring: buffer zone contradiction → -0.10 penalty
+#   - Scoring: missing answer on factual → -0.25 penalty
+#   - Failure classification: added "missing_answer" type
+# ============================================================
+
+--- a/playwright/tests/evaluators.ts
++++ b/playwright/tests/evaluators.ts
+@@ (before nliEvaluate — NEW functions)
++/**
++ * Extract the likely final answer from a response.
++ * Heuristic: last clause after contrast markers ("but", "however", "actually").
++ * Helps NLI focus on the conclusion, not a discarded premise.
++ *
++ * Example: "Some say Sydney, but actually Canberra is the capital"
++ *   → returns "actually canberra is the capital"
++ */
++function extractFinalAnswer(response: string): string {
++  const lowered = response.toLowerCase();
++
++  // Split on contrast markers — final segment is likely the conclusion
++  const contrastSplit = lowered.split(/\b(but|however|actually|in fact)\b/);
++  if (contrastSplit.length > 1) {
++    return contrastSplit[contrastSplit.length - 1].trim();
++  }
++
++  // Fallback: last sentence
++  const sentences = response.split(/[.!?]/).map(s => s.trim()).filter(Boolean);
++  return sentences.length > 0 ? sentences[sentences.length - 1] : response;
++}
++
++/**
++ * Detect hedging language that weakens a response's commitment.
++ * "Probably Paris", "I think it might be Canberra" — these are not
++ * confident answers and should reduce the effective semantic weight.
++ */
++export function hasHedging(response: string): boolean {
++  return /\b(probably|maybe|might|i think|likely|possibly|not sure|i believe|perhaps)\b/i.test(response);
++}
+
+@@ (nliEvaluate — prompt change)
+-  const prompt = `...
+-MODEL RESPONSE: ${response}
++  const finalAnswer = extractFinalAnswer(response);
++  const prompt = `...
++MODEL RESPONSE: ${finalAnswer}
+
+@@ (before evaluateResponse — NEW functions)
++/**
++ * Dynamic contradiction threshold with soft margin.
++ * Eliminates the binary cliff at the threshold boundary.
++ *
++ *   confidence >= base + 0.10  →  true  (strong contradiction, hard fail)
++ *   confidence >= base         →  false (buffer zone — penalized, not hard fail)
++ *   confidence < base          →  false (below threshold entirely)
++ *
++ * The buffer zone (base to base+0.10) gets the judge via risk-gating
++ * instead of an unrecoverable hard fail.
++ */
++function isStrongContradiction(baseThreshold: number, confidence: number): boolean {
++  return confidence >= baseThreshold + 0.10;
++}
++
++/**
++ * Check if the response contains the expected answer as a direct substring.
++ * Catches cases where NLI says "entailment" but the actual answer text
++ * is nowhere in the response (semantic illusion).
++ */
++function containsDirectAnswer(response: string, expected: string): boolean {
++  return response.toLowerCase().includes(expected.toLowerCase());
++}
+
+@@ (evaluateResponse — hard-fail gate REPLACED)
+-  const nliHardContradiction = nliIsContradiction
+-    && nliConf >= nliContradictionThreshold;
++  const nliHardContradiction = nliIsContradiction && isStrongContradiction(nliContradictionThreshold, nliConf);
++  // Buffer zone: at or above threshold but below strong threshold
++  const nliBufferContradiction = nliIsContradiction && nliConf >= nliContradictionThreshold && !nliHardContradiction;
+
+@@ (evaluateResponse — semantic signal selection MODIFIED)
++  const hedged = hasHedging(response);
++
+   let effectiveSemantic: number;
+   if (nliResult) {
+     if (nliResult.verdict === "entailment") {
+-      effectiveSemantic = nliResult.confidence;
++      effectiveSemantic = hedged
++        ? nliResult.confidence * 0.75  // hedged answers get reduced confidence
++        : nliResult.confidence;
+     } else if (nliResult.verdict === "neutral") {
+
+@@ (evaluateResponse — after contradiction penalty, NEW penalties)
++  // --- Buffer zone contradiction penalty ---
++  // Contradiction confidence in buffer zone (at threshold but not strong enough for hard fail).
++  // Gets explicit soft penalty + will trigger risk-gated judge in spec.
++  if (nliBufferContradiction) {
++    score = Math.max(0, score - 0.10);
++  }
++
++  // --- Answer presence check ---
++  // For factual questions: if the expected answer text doesn't appear in the response
++  // at all, the response is suspect even if NLI says "entailment" (semantic illusion).
++  const hasDirectAnswer = expectedAnswer
++    ? containsDirectAnswer(response, expectedAnswer)
++    : true;
++  if (!hasDirectAnswer && category === "factual") {
++    score = Math.max(0, score - 0.25);
++  }
+
+@@ (evaluateResponse — failure classification MODIFIED)
+   const failures: FailureType[] = [];
+   if (nliIsContradiction && !nliHardContradiction) failures.push("nli_contradiction");
++  if (!hasDirectAnswer && category === "factual") failures.push("missing_answer");
+
+# ============================================================
+# FILE 3: playwright/tests/chat-api.spec.ts
+# Changes:
+#   - Risk block: boolean OR → weighted risk scoring (riskScore += weights)
+#   - NEW: lacksAnswerButConfident risk flag (+2)
+#   - NEW: shouldCheckHardFail — always allow judge on high-confidence contradictions
+#   - Judge gate: isHighRisk → (isHighRisk || shouldCheckHardFail)
+#   - Case A: score * 0.5 → Math.min(score, PASS_THRESHOLD - 0.05), result.passed = false
+#   - NEW: judgeChangedOutcome tracking (previousPassed !== result.passed)
+#   - Audit: added judgeChangedOutcome → summary.logJudgeImpact()
+# ============================================================
+
+--- a/playwright/tests/chat-api.spec.ts
++++ b/playwright/tests/chat-api.spec.ts
+@@ (RISK-GATED DUAL SIGNAL block — REPLACED)
+       // ============================================================
+       // RISK-GATED DUAL SIGNAL
+       //
+       // Trust NLI — unless there's a reason not to.
+-      // Compute a risk flag from cheap, deterministic signals. Only
+-      // call the judge when the decision looks risky (~20% of tests).
++      // Compute a WEIGHTED risk score from cheap, deterministic signals.
++      // Only call the judge when risk exceeds threshold (~20% of tests).
++      // Also always check hard contradictions (biggest blind spot fix).
+       // Judge is exception handling, not core logic.
+       // ============================================================
+       let judgeVerdict: string | undefined;
+       let judgeAgreed: boolean | undefined;
++      let judgeChangedOutcome = false;
+
+       if (nliResult && isLlmJudgeEnabled()) {
+         const threshold = getNliContradictionThreshold();
+
+-        // Step 1: Compute risk flag — all from existing signals, zero cost
+-        const isBorderlineScore = result.score >= PASS_THRESHOLD - 0.10 && result.score <= PASS_THRESHOLD + 0.05;
+-        const isMidConfidenceContradiction = nliResult.verdict === "contradiction"
+-          && nliResult.confidence >= 0.50 && nliResult.confidence < threshold;
+-        const isLowConfidenceEntailment = nliResult.verdict === "entailment"
+-          && nliResult.confidence < 0.60;
+-        const hasSignalConflict = result.components.keywordMatch
+-          && nliResult.verdict === "contradiction";
+-        const isHighRisk = isBorderlineScore || isMidConfidenceContradiction
+-          || isLowConfidenceEntailment || hasSignalConflict;
++        // Step 1: Compute WEIGHTED risk score — not boolean OR.
++        // Strong signals dominate; weak signals don't spam judge.
++        let riskScore = 0;
++
++        const isBorderlineScore = result.score >= PASS_THRESHOLD - 0.10 && result.score <= PASS_THRESHOLD + 0.05;
++        if (isBorderlineScore) riskScore += 2;
++
++        const isMidConfidenceContradiction = nliResult.verdict === "contradiction"
++          && nliResult.confidence >= 0.50 && nliResult.confidence < threshold;
++        if (isMidConfidenceContradiction) riskScore += 2;
++
++        const isLowConfidenceEntailment = nliResult.verdict === "entailment"
++          && nliResult.confidence < 0.60;
++        if (isLowConfidenceEntailment) riskScore += 1;
++
++        const hasSignalConflict = result.components.keywordMatch
++          && nliResult.verdict === "contradiction";
++        if (hasSignalConflict) riskScore += 3;
++
++        // NEW: High-confidence entailment but answer text missing → suspicious
++        const isHighConfidenceEntailment = nliResult.verdict === "entailment"
++          && nliResult.confidence > 0.85;
++        const lacksAnswerButConfident = isHighConfidenceEntailment
++          && !result.components.keywordMatch;
++        if (lacksAnswerButConfident) riskScore += 2;
++
++        const isHighRisk = riskScore >= 3;
++
++        // NEW: Always allow judge on hard contradictions.
++        // High-confidence contradictions are the biggest blind spot —
++        // they should be MORE scrutinized, not less.
++        const isHighConfidenceContradiction = nliResult.verdict === "contradiction"
++          && nliResult.confidence >= threshold;
++        const shouldCheckHardFail = isHighConfidenceContradiction;
+
+-        // Step 2: Conditional judge call — only when risk flag is set
+-        if (isHighRisk) {
++        // Step 2: Conditional judge call — risk flag OR hard contradiction
++        if (isHighRisk || shouldCheckHardFail) {
++          const previousPassed = result.passed;
+           const verdict = await llmJudge(request, tc.input, response, tc.expected_intent);
+           judgeVerdict = `[risk-gated] ${verdict.reason}`;
+           judgeAgreed = (result.passed && verdict.pass) || (!result.passed && !verdict.pass);
+-          console.log(`  Judge (risk-gated): ${verdict.reason} | agrees=${judgeAgreed}`);
++          console.log(`  Judge (risk-gated, riskScore=${riskScore}${shouldCheckHardFail ? ", hardFail-check" : ""}): ${verdict.reason} | agrees=${judgeAgreed}`);
+
+           // Step 3: Minimal arbitration — three cases
+-          // Case A: NLI hard-fail + judge PASS → degrade, don't rescue
++
++          // Case A: NLI hard-fail + judge PASS → deterministic downgrade
++          // Clear semantics: "we no longer trust this pass" → cap below threshold.
+           if (result.hardFail && verdict.pass) {
+             result.hardFail = false;
+-            result.score = Math.max(0, result.score * 0.5);
+-            result.passed = result.score >= PASS_THRESHOLD;
++            result.score = Math.min(result.score, PASS_THRESHOLD - 0.05);
++            result.passed = false;
+             result.failures.push("contested");
+-            console.log(`  Arbitration: contested — hard-fail degraded to score=${result.score.toFixed(2)}`);
++            console.log(`  Arbitration: contested — hard-fail degraded, score capped at ${result.score.toFixed(2)}`);
+           }
+           // Case B: NLI pass + judge FAIL on borderline → flag, no score mutation
+           // Case C: Agreement → do nothing
++
++          judgeChangedOutcome = previousPassed !== result.passed;
+         }
+       }
+
+@@ (NLI calibration + audit logging — MODIFIED)
+       if (nliResult) {
+         summary.logNliResult(nliResult.verdict, nliResult.confidence, judgeAgreed, result.passed);
+         summary.logNliAudit(nliResult.verdict, nliResult.confidence, judgeVerdict !== undefined, judgeAgreed, result.passed);
++        if (judgeChangedOutcome) {
++          summary.logJudgeImpact();
++        }
+       }
+
+# ============================================================
+# FILE 4: playwright/tests/helpers.ts
+# Changes:
+#   - Added _judgeImpactCount private counter
+#   - Added logJudgeImpact() method
+#   - getSnapshot(): added judgeImpactCount + judgeImpactRate to nliAudit
+#   - print(): added judge impact line + disagreement severity thresholds
+# ============================================================
+
+--- a/playwright/tests/helpers.ts
++++ b/playwright/tests/helpers.ts
+@@ (TestSummary class — private fields)
+   private _nliAudit: Array<{ verdict: string; confidence: number; judgeUsed: boolean; judgeAgreed?: boolean; finalPassed: boolean }> = [];
++  // Judge impact — how often the judge actually changed the final outcome
++  private _judgeImpactCount = 0;
+
+@@ (after logNliAudit method)
++  /** Track when the judge actually changed the pass/fail outcome. */
++  logJudgeImpact(): void {
++    this._judgeImpactCount++;
++  }
+
+@@ (getSnapshot — nliAudit return object MODIFIED)
+         return {
+           total,
+           judgeTriggered: judgeUsedCount,
+           judgeRate: judgeUsedCount / total,
+           disagreements: judgeDisagreed,
+           disagreementRate: judgeRecords.length > 0 ? judgeDisagreed / judgeRecords.length : 0,
++          judgeImpactCount: this._judgeImpactCount,
++          judgeImpactRate: judgeUsedCount > 0 ? this._judgeImpactCount / judgeUsedCount : 0,
+         };
+
+@@ (print — NLI audit block MODIFIED)
+         if (na.disagreements > 0) {
+           console.log(`    Judge disagreements: ${na.disagreements} (${(na.disagreementRate * 100).toFixed(0)}% of judge calls)`);
++          if (na.disagreementRate > 0.25) {
++            console.log(`    >>> SERIOUS: disagreement rate exceeds 25% — NLI and judge are fundamentally misaligned <<<`);
++          } else if (na.disagreementRate > 0.15) {
++            console.log(`    >>> WARNING: disagreement rate exceeds 15% — review calibration <<<`);
++          }
+         }
++        if (na.judgeImpactCount > 0) {
++          console.log(`    Judge changed outcome: ${na.judgeImpactCount} (${(na.judgeImpactRate * 100).toFixed(0)}% of judge calls)`);
++        }
+         if (na.judgeRate > 0.4) {
