@@ -133,6 +133,9 @@ env/
 venv/
 ENV/
 env.bak/
+
+# VS Code local config (may contain tokens/secrets)
+.vscode/
 venv.bak/
 
 # Spyder project settings
